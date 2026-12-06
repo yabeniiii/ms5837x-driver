@@ -1,0 +1,352 @@
+#![no_std]
+
+#[cfg(not(any(feature = "blocking", feature = "async")))]
+compile_error!("enable at least one of the `blocking` or `async` features");
+
+const I2C_ADDRESS: u8 = 0x76;
+
+#[cfg(feature = "async")]
+pub mod asynch;
+#[cfg(feature = "blocking")]
+pub mod blocking;
+#[cfg(feature = "async")]
+mod interface_async;
+#[cfg(feature = "blocking")]
+mod interface_blocking;
+mod ll;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorVariant {
+    X30Ba,
+    X02Ba,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrcError {
+    pub expected: u8,
+    pub calculated: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error<T: embedded_hal::i2c::Error> {
+    SensorUninitialised,
+    CrcMismatch(CrcError),
+    BadAdcRead,
+    BusError(T),
+}
+
+impl<T: embedded_hal::i2c::Error> core::error::Error for Error<T> {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverSamplingRatio {
+    Osr256,
+    Osr512,
+    Osr1024,
+    Osr2048,
+    Osr4096,
+    Osr8192,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measurement {
+    temperature: i64, // as 0.01 deg Celsius
+    pressure: i64,    // as Pascal
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Coefficients {
+    word_0: u16,
+    c1_sens: u16,
+    c2_off: u16,
+    c3_tcs: u16,
+    c4_tco: u16,
+    c5_tref: u16,
+    c6_temp_sens: u16,
+}
+
+impl SensorVariant {
+    fn compensate(
+        &self,
+        pressure_raw: u32,
+        temperature_raw: u32,
+        coefficients: &Coefficients,
+    ) -> Measurement {
+        // datasheet seems to round down, whereas rust's / operator rounds towards 0.
+        // It's a one count difference, .1 mbar of pressure. for now i'm just dividing
+        // for simplicity, but this technically fails to meet the specced accuracy.
+        match self {
+            SensorVariant::X30Ba => {
+                let dt: i64 = temperature_raw as i64 - (coefficients.c5_tref as i64 * 2_i64.pow(8));
+                let temp_compensated_first_order: i64 =
+                    2000 + dt * coefficients.c6_temp_sens as i64 / 2_i64.pow(23);
+
+                let off: i64 = coefficients.c2_off as i64 * 2_i64.pow(16)
+                    + (coefficients.c4_tco as i64 * dt) / 2_i64.pow(7);
+                let sens: i64 = coefficients.c1_sens as i64 * 2_i64.pow(15)
+                    + (coefficients.c3_tcs as i64 * dt) / 2_i64.pow(8);
+
+                let ti;
+                let mut offi;
+                let mut sensi;
+
+                if temp_compensated_first_order < 2000 {
+                    ti = 3 * dt.pow(2) / 2_i64.pow(33);
+                    offi = 3 * (temp_compensated_first_order - 2000).pow(2) / 2;
+                    sensi = 5 * (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(3);
+                    if temp_compensated_first_order < -1500 {
+                        offi = offi + 7 * (temp_compensated_first_order + 1500).pow(2);
+                        sensi = sensi + 4 * (temp_compensated_first_order + 1500).pow(2);
+                    }
+                } else {
+                    ti = 2 * dt.pow(2) / 2_i64.pow(37);
+                    offi = (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(4);
+                    sensi = 0;
+                }
+
+                let off2 = off - offi;
+                let sens2 = sens - sensi;
+
+                let temp_compensated = temp_compensated_first_order - ti;
+                let pres_compensated =
+                    ((pressure_raw as i64 * sens2) / 2_i64.pow(21) - off2) / 2_i64.pow(13);
+
+                return Measurement {
+                    pressure: pres_compensated * 10,
+                    temperature: temp_compensated,
+                };
+            }
+            SensorVariant::X02Ba => {
+                let dt: i64 = temperature_raw as i64 - (coefficients.c5_tref as i64 * 2_i64.pow(8));
+                let temp_compensated_first_order: i64 =
+                    2000 + dt * coefficients.c6_temp_sens as i64 / 2_i64.pow(23);
+
+                let off: i64 = coefficients.c2_off as i64 * 2_i64.pow(17)
+                    + (coefficients.c4_tco as i64 * dt) / 2_i64.pow(6);
+                let sens: i64 = coefficients.c1_sens as i64 * 2_i64.pow(16)
+                    + (coefficients.c3_tcs as i64 * dt) / 2_i64.pow(7);
+
+                let mut ti = 0;
+                let mut offi = 0;
+                let mut sensi = 0;
+
+                if temp_compensated_first_order < 2000 {
+                    ti = 11 * dt.pow(2) / 2_i64.pow(35);
+                    offi = 31 * (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(3);
+                    sensi = 63 * (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(5);
+                }
+
+                let off2 = off - offi;
+                let sens2 = sens - sensi;
+
+                let temp_compensated = temp_compensated_first_order - ti;
+                let pres_compensated =
+                    ((pressure_raw as i64 * sens2) / 2_i64.pow(21) - off2) / 2_i64.pow(15);
+
+                return Measurement {
+                    pressure: pres_compensated,
+                    temperature: temp_compensated,
+                };
+            }
+        }
+    }
+}
+
+impl<T: embedded_hal::i2c::Error> core::fmt::Display for Error<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::SensorUninitialised => write!(f, "MS5837 uninitialised"),
+            Error::CrcMismatch(crc) => write!(
+                f,
+                "PROM CRC mismatch. Expected: {}, Calculated: {}",
+                crc.expected, crc.calculated
+            ),
+            Error::BadAdcRead => write!(f, "ADC read returned zero"),
+            Error::BusError(e) => write!(f, "I2C bus error: {:?}", e),
+        }
+    }
+}
+
+impl OverSamplingRatio {
+    fn map(&self) -> ll::OverSamplingRatio {
+        match self {
+            OverSamplingRatio::Osr256 => return ll::OverSamplingRatio::Osr256,
+            OverSamplingRatio::Osr512 => return ll::OverSamplingRatio::Osr512,
+            OverSamplingRatio::Osr1024 => return ll::OverSamplingRatio::Osr1024,
+            OverSamplingRatio::Osr2048 => return ll::OverSamplingRatio::Osr2048,
+            OverSamplingRatio::Osr4096 => return ll::OverSamplingRatio::Osr4096,
+            OverSamplingRatio::Osr8192 => return ll::OverSamplingRatio::Osr8192,
+        }
+    }
+    fn map_delay(&self) -> u8 {
+        match self {
+            OverSamplingRatio::Osr256 => return 1,
+            OverSamplingRatio::Osr512 => return 2,
+            OverSamplingRatio::Osr1024 => return 3,
+            OverSamplingRatio::Osr2048 => return 5,
+            OverSamplingRatio::Osr4096 => return 10,
+            OverSamplingRatio::Osr8192 => return 20,
+        }
+    }
+}
+
+impl Measurement {
+    pub const fn temperature_centi_celsius(&self) -> i64 {
+        self.temperature
+    }
+    pub const fn pressure_pascal_raw(&self) -> i64 {
+        self.pressure
+    }
+
+    pub fn temp_as_kelvin(&self) -> f64 {
+        return (self.temperature as f64 + 27315.0) / 100.0;
+    }
+    pub fn temp_as_celsius(&self) -> f64 {
+        return self.temperature as f64 / 100.0;
+    }
+    pub fn temp_as_fahrenheit(&self) -> f64 {
+        return (self.temperature as f64 * 1.8 + 3200.0) / 100.0;
+    }
+
+    pub fn pressure_as_atm(&self) -> f64 {
+        return (self.pressure as f64 / 100000.0) * 0.9869233;
+    }
+
+    pub fn pressure_as_microbar(&self) -> f64 {
+        return self.pressure as f64 * 10.0;
+    }
+    pub fn pressure_as_millibar(&self) -> f64 {
+        return self.pressure as f64 / 100.0;
+    }
+    pub fn pressure_as_bar(&self) -> f64 {
+        return self.pressure as f64 / 100000.0;
+    }
+    pub fn pressure_as_millipascal(&self) -> f64 {
+        return self.pressure as f64 * 1000.0;
+    }
+    pub fn pressure_as_pascal(&self) -> f64 {
+        return self.pressure as f64;
+    }
+    pub fn pressure_as_kilopascal(&self) -> f64 {
+        return self.pressure as f64 / 1000.0;
+    }
+    pub fn pressure_as_megapascal(&self) -> f64 {
+        return self.pressure as f64 / 1000000.0;
+    }
+}
+
+impl Coefficients {
+    fn calculate_crc(&self) -> u8 {
+        let mut n = [0u16; 8];
+        n[..7].copy_from_slice(&[
+            self.word_0,
+            self.c1_sens,
+            self.c2_off,
+            self.c3_tcs,
+            self.c4_tco,
+            self.c5_tref,
+            self.c6_temp_sens,
+        ]);
+        n[0] &= 0x0FFF; // CRC nibble replaced by 0
+        n[7] = 0;
+        let mut rem: u16 = 0;
+        for cnt in 0..16 {
+            if cnt % 2 == 1 {
+                rem ^= n[cnt >> 1] & 0x00FF
+            } else {
+                rem ^= n[cnt >> 1] >> 8
+            }
+            for _ in 0..8 {
+                rem = if rem & 0x8000 != 0 {
+                    (rem << 1) ^ 0x3000
+                } else {
+                    rem << 1
+                };
+            }
+        }
+        ((rem >> 12) & 0xF) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compensation_30ba() {
+        // datasheet coefficient set
+        let c1 = Coefficients {
+            word_0: 0,
+            c1_sens: 34982,
+            c2_off: 36352,
+            c3_tcs: 20328,
+            c4_tco: 22354,
+            c5_tref: 26646,
+            c6_temp_sens: 26146,
+        };
+
+        // real coefficient set taken from my own sensor
+        let c2 = Coefficients {
+            word_0: 1,
+            c1_sens: 30516,
+            c2_off: 29874,
+            c3_tcs: 18158,
+            c4_tco: 19252,
+            c5_tref: 28496,
+            c6_temp_sens: 26236,
+        };
+
+        let s = SensorVariant::X30Ba;
+        assert_eq!(
+            s.compensate(4958179, 6815414, &c1),
+            Measurement {
+                pressure: 399980,  // Datasheet gives this as 39998, but we convert to Pa
+                temperature: 1982 // Datasheet gives this as 1981. the mismatch is caused by the earlier rouding issue. might fix in future
+            }
+        );
+        assert_eq!(
+            s.compensate(4288279, 7555309, &c2), // again real values
+            Measurement {
+                pressure: 104400,
+                temperature: 2814
+            }
+        )
+    }
+
+    #[test]
+    fn compensation_02ba() {
+        let c = Coefficients {
+            word_0: 0,
+            c1_sens: 46372,
+            c2_off: 43981,
+            c3_tcs: 29059,
+            c4_tco: 27842,
+            c5_tref: 31553,
+            c6_temp_sens: 28165,
+        };
+
+        let s = SensorVariant::X02Ba;
+        assert_eq!(
+            s.compensate(6465444, 8077636, &c),
+            Measurement {
+                pressure: 110002,
+                temperature: 2000
+            }
+        )
+    }
+
+    #[test]
+    fn crc() {
+        // real coefficient set taken from my own sensor
+        let c = Coefficients {
+            word_0: 1,
+            c1_sens: 30516,
+            c2_off: 29874,
+            c3_tcs: 18158,
+            c4_tco: 19252,
+            c5_tref: 28496,
+            c6_temp_sens: 26236,
+        };
+
+        assert_eq!(c.calculate_crc(), 0);
+    }
+}

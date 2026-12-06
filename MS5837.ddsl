@@ -1,0 +1,58 @@
+device Ms5837 {
+  command-address-type: u8,
+  default-byte-order: BE,
+
+  command Reset {
+    address: 0x1E,
+  },
+
+  enum OverSamplingRatio {
+    OSR256: _,
+    OSR512: _,
+    OSR1024: _,
+    OSR2048: _,
+    OSR4096: _,
+    OSR8192: _,
+  },
+
+  command ConvertPressure[OverSamplingRatio stride 2] {
+    address: 0x40,
+  },
+
+  command ConvertTemperature[OverSamplingRatio stride 2] {
+    address: 0x50,
+  },
+
+  command AdcRead {
+    address: 0x00,
+    fields-out: fieldset _ {
+      size-bytes: 3,
+      field value 23:0 RO -> u32,
+    },
+  },
+  
+  enum PromRegion {
+    /// CRC-4 in bits 15:12, product type in 11:5, factory settings in 4:0
+    Word0: _,
+    /// C1, pressure sensitivity (SENS_T1)
+    C1Sens: _,
+    /// C2, pressure offset (OFF_T1)
+    C2Off: _,
+    /// C3, temperature coefficient of pressure sensitivity (TCS)
+    C3Tcs: _,
+    /// C4, temperature coefficient of pressure offset (TCO)
+    C4Tco: _,
+    /// C5, reference temperature (T_REF), a raw D2 count divided by 256
+    C5Tref: _,
+    /// C6, temperature coefficient of the temperature (TEMPSENS)
+    C6TempSens: _,
+  },
+
+  command PromRead[PromRegion stride 2] {
+    address: 0xA0,
+    fields-out: fieldset _ {
+      size-bytes: 2,
+      field value 15:0 RO -> u16
+    },
+  },
+}

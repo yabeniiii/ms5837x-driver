@@ -1,0 +1,30 @@
+[package]
+name = "ms5837x-driver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = ""
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yabeniiii/ms5837x-driver"
+readme = "README.md"
+keywords = ["ms5837", "pressure", "sensor", "embedded-hal", "no-std"]
+categories = ["embedded", "no-std", "hardware-support"]
+
+[lib]
+name = "ms5837"
+
+[dependencies]
+device-driver = { version = "2.2", default-features = false }
+embedded-hal = { version = "1" }
+embedded-hal-async = { version = "1", optional = true }
+
+[features]
+default = ["blocking"]
+blocking = []
+async = ["dep:embedded-hal-async"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.clippy]
+needless_return = "allow"
