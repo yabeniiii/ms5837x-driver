@@ -1,12 +1,64 @@
+//! A blocking and/or async driver for the TE Connectivity MS5837 series of
+//! barometers, for no_std systems using embedded_hal/embedded_hal_async.
+//!
+//! At least one of the blocking or async features must be enabled in your
+//! cargo.toml. Both can be used simultaneously.
+//!
+//! Your entry point is either [`blocking::Ms5837::new()`] or [`asynch::Ms5837::new()`]
+//!
+//! # Example
+//! ```no_run
+//! # fn demo<I, D>(i2c: I, delay: D) -> Result<(), ms5837::Error<I::Error>>
+//! # where
+//! #     I: embedded_hal::i2c::I2c,
+//! #     D: embedded_hal::delay::DelayNs,
+//! # {
+//! use ms5837::{blocking::Ms5837, OverSamplingRatio, SensorVariant};
+//!
+//! // Select your sensor variant (!important! readings will be silently wrong otherwise)
+//! let mut baro = Ms5837::new(
+//!     SensorVariant::X30Ba,
+//!     i2c,
+//!     delay,
+//! );
+//!
+//! // You must initialise the sensor before taking any readings.
+//! // This loads and validates your sensor's unique coefficients, used for
+//! // calculating the measurement from raw sensor readings.
+//! // Note: this can fail. The driver will refuse to take a measurement
+//! // until you've had a successful init.
+//! if let Err(e) = baro.init() {
+//!     // handle the error as you please
+//! }
+//!
+//! // Then take your measurement
+//! match baro.measure(OverSamplingRatio::Osr8192) {
+//!     Ok(m) => (), // m contains your measurement. you can retreive values with, for example
+//!         // m.temperature_to_celsius(),
+//!         // m.pressure_to_atm()
+//!     Err(e) => (), // handle the error as you please
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//! The pattern for the async variant is identical aside from adding .await
+//!
+//! ## Known Limitations
+//! When performing the compensation maths, the datasheet seems to round down,
+//! whereas rust's / operator rounds towards 0.
+//! It's a one count difference, .1 mbar of pressure, in *some* cases. For now i'm just dividing
+//! for simplicity, but this is technically out of spec.
+
 #![no_std]
-// #![deny(missing_docs)]
+#![deny(missing_docs)]
 
 #[cfg(not(any(feature = "blocking", feature = "async")))]
 compile_error!("enable at least one of the `blocking` or `async` features");
 
-//  MS5837 address can't be changed
+//  MS5837 address can't be changed, 0x76 is 7bit form
 const I2C_ADDRESS: u8 = 0x76;
 
+// This is used in a loop in the init functions to load coefficients from the PROM
 const PROM_REGIONS: [ll::PromRegion; 7] = [
     ll::PromRegion::Word0,
     ll::PromRegion::C1Sens,
@@ -17,56 +69,93 @@ const PROM_REGIONS: [ll::PromRegion; 7] = [
     ll::PromRegion::C6TempSens,
 ];
 
+#[cfg(feature = "async")]
 pub mod asynch;
 #[cfg(feature = "blocking")]
 pub mod blocking;
+#[cfg(feature = "async")]
 mod interface_async;
 #[cfg(feature = "blocking")]
 mod interface_blocking;
 mod ll;
 
+/// Decides whether you're using the compensation maths for the
+/// MS5837-30BA or MS5837-02BA, with maximum pressure of 30bar and 2bar respectively. Using the wrong one will cause measurements
+/// to be silently incorrect.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SensorVariant {
+    /// MS5837-30BA variant
     X30Ba,
+    /// MS5837-02BA variant
     X02Ba,
 }
 
+/// Returned in the case of a CRC mismatch
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrcError {
+    /// the crc4 nibble read from the sensor's PROM
     pub expected: u8,
+    /// the crc4 calculated from the contents of the PROM
     pub calculated: u8,
 }
 
+/// Error type used for the whole driver
+///
+/// T: embedded_hal i2c error type
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Error<T> {
+    /// A measurement was attempted on an uninitialised sensor, or a sensor whose reinitialisation failed
     SensorUninitialised,
+    /// PROM words 1-6 read as zeros, could be caused by a bad bus
     BadPromRead,
+    /// Read and calculated CRC nibble mismatch, probably caused by a bad PROM read
     CrcMismatch(CrcError),
+    /// An ADC read of 0 is documented as only occurring in error cases (interrupted or no conversion)
     BadAdcRead,
+    /// wrapped I2C error
     BusError(T),
 }
 
 impl<T: embedded_hal::i2c::Error> core::error::Error for Error<T> {}
 
+/// ADC sampling count, higher ratios give less noise/more accurate readings,
+/// but longer conversion times. This is a tradeoff for you to decide on.
+/// Conversion times are rounded up with some margin from the datasheet maximum, and are, in order,
+/// 1, 2, 3, 5, 10, and 20ms. A full measurement takes 2x this delay, as the delay is required
+/// after each temperature and pressure conversion is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverSamplingRatio {
+    /// 256 samples with 1ms conversion time
     Osr256,
+    /// 512 samples with 2ms conversion time
     Osr512,
+    /// 1024 samples with 3ms conversion time
     Osr1024,
+    /// 2048 samples with 5ms conversion time
     Osr2048,
+    /// 4096 samples with 10ms conversion time
     Osr4096,
+    /// 8192 samples with 20ms conversion time
     Osr8192,
 }
 
+/// Represents a full measurement.
+/// Values can be pulled out in several units by their respective member functions.
+/// `temperature_centi_celsius() -> i64` and
+/// `pressure_pascal() -> i64`  
+/// Return the values as-stored, in .01 degrees Celsius and Pascals, respectively.  
+/// If using the 30BA, pressure is normalised as it natively returns in units of 10Pa
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Measurement {
     temperature: i64, // as 0.01 deg Celsius
-    pressure: i64,    // as Pascal
+    pressure: i64,    // as Pascal, normalised in the case of a x30BA
 }
 
+// Stores the read contents of the sensor's PROM, and provides validation and CRC calculation
+// Factory CRC nibble is contained in bits 15:12 of word_0
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Coefficients {
     word_0: u16,
@@ -86,7 +175,7 @@ impl SensorVariant {
         coefficients: &Coefficients,
     ) -> Measurement {
         // datasheet seems to round down, whereas rust's / operator rounds towards 0.
-        // It's a one count difference, .1 mbar of pressure. for now i'm just dividing
+        // It's a one count difference, 10Pa of pressure for 30BA and 1Pa for 02BA. for now i'm just dividing
         // for simplicity, but this technically fails to meet the specced accuracy.
         match self {
             SensorVariant::X30Ba => {
@@ -103,15 +192,18 @@ impl SensorVariant {
                 let mut offi;
                 let mut sensi;
 
+                // second order compensation for <20degC case
                 if temp_compensated_first_order < 2000 {
                     ti = 3 * dt.pow(2) / 2_i64.pow(33);
                     offi = 3 * (temp_compensated_first_order - 2000).pow(2) / 2;
                     sensi = 5 * (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(3);
+                    // second order compensation for <-15degC case
                     if temp_compensated_first_order < -1500 {
-                        offi = offi + 7 * (temp_compensated_first_order + 1500).pow(2);
-                        sensi = sensi + 4 * (temp_compensated_first_order + 1500).pow(2);
+                        offi += 7 * (temp_compensated_first_order + 1500).pow(2);
+                        sensi += 4 * (temp_compensated_first_order + 1500).pow(2);
                     }
                 } else {
+                    // second order for >20degC
                     ti = 2 * dt.pow(2) / 2_i64.pow(37);
                     offi = (temp_compensated_first_order - 2000).pow(2) / 2_i64.pow(4);
                     sensi = 0;
@@ -174,7 +266,7 @@ impl<T: embedded_hal::i2c::Error> core::fmt::Display for Error<T> {
                 "prom crc mismatch: expected {}, calculated {}",
                 c.expected, c.calculated
             ),
-            Error::BadPromRead => f.write_str("prom read all zeros"),
+            Error::BadPromRead => f.write_str("prom words 1-6 read all zeros"),
             Error::BadAdcRead => f.write_str("adc read returned zero"),
             Error::BusError(e) => write!(f, "i2c bus error: {}", e.kind()),
         }
@@ -208,44 +300,57 @@ impl OverSamplingRatio {
 }
 
 impl Measurement {
+    /// Temperature in 0.01 degC, as stored
     pub const fn temperature_centi_celsius(self) -> i64 {
         self.temperature
     }
+    /// Pressure in Pascals, as stored
     pub const fn pressure_pascal(self) -> i64 {
         self.pressure
     }
 
+    /// Temperature in Kelvin
     pub fn temperature_to_kelvin(self) -> f64 {
         return (self.temperature as f64 + 27315.0) / 100.0;
     }
+    /// Temperature in Celsius
     pub fn temperature_to_celsius(self) -> f64 {
         return self.temperature as f64 / 100.0;
     }
+    /// Temperature in Fahrenheit
     pub fn temperature_to_fahrenheit(self) -> f64 {
         return (self.temperature as f64 * 1.8 + 3200.0) / 100.0;
     }
 
+    /// Pressure in atmospheres (rounded to 7 decimals)
     pub fn pressure_to_atm(self) -> f64 {
         return (self.pressure as f64 / 100000.0) * 0.9869233;
     }
+    /// Pressure in microbar
     pub fn pressure_to_microbar(self) -> f64 {
         return self.pressure as f64 * 10.0;
     }
+    /// Pressure in millibar
     pub fn pressure_to_millibar(self) -> f64 {
         return self.pressure as f64 / 100.0;
     }
+    /// Pressure in bar
     pub fn pressure_to_bar(self) -> f64 {
         return self.pressure as f64 / 100000.0;
     }
+    /// Pressure in millipascal
     pub fn pressure_to_millipascal(self) -> f64 {
         return self.pressure as f64 * 1000.0;
     }
+    /// Pressure in pascal
     pub fn pressure_to_pascal(self) -> f64 {
         return self.pressure as f64;
     }
+    /// Pressure in kilopascal
     pub fn pressure_to_kilopascal(self) -> f64 {
         return self.pressure as f64 / 1000.0;
     }
+    /// Pressure in megapascal
     pub fn pressure_to_megapascal(self) -> f64 {
         return self.pressure as f64 / 1000000.0;
     }
@@ -340,7 +445,7 @@ mod tests {
             s.compensate(4958179, 6815414, &c1),
             Measurement {
                 pressure: 399980,  // Datasheet gives this as 39998, but we convert to Pa
-                temperature: 1982 // Datasheet gives this as 1981. the mismatch is caused by the earlier rouding issue. might fix in future
+                temperature: 1982 // Datasheet gives this as 1981. the mismatch is caused by the earlier rounding issue. will fix in future
             }
         );
         assert_eq!(

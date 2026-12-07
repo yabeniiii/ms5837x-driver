@@ -3,7 +3,7 @@ name = "ms5837x-driver"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = ""
+description = "Async and blocking drivers for MS5837 series pressure sensors"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/yabeniiii/ms5837x-driver"
 readme = "README.md"
@@ -16,7 +16,7 @@ name = "ms5837"
 [dependencies]
 device-driver = { version = "2.2", default-features = false }
 embedded-hal = { version = "1" }
-embedded-hal-async = { version = "1", optional = true }
+embedded-hal-async = { version = "1", optional = true}
 
 [features]
 default = ["blocking"]

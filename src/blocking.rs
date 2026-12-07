@@ -1,3 +1,4 @@
+//! Blocking driver.
 use crate::Coefficients;
 use crate::Error;
 use crate::Measurement;
@@ -7,6 +8,10 @@ use crate::SensorVariant;
 use crate::interface_blocking;
 use crate::ll;
 
+/// Represents a blocking MS5837 sensor  
+/// Generics:
+/// - `I2C`: the bus provided by embedded_hal
+/// - `D`: delay provider from embedded_hal
 pub struct Ms5837<I2C, D>
 where
     I2C: embedded_hal::i2c::I2c,
@@ -19,6 +24,10 @@ where
 }
 
 impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D> {
+    /// `sensor_variant` - Decides if we use the compensation maths for the -30BA or -02BA  
+    /// `i2c` - I2C bus provided by your hal. Takes ownership  
+    /// `delay` - Delay provider provided by your hal. Takes ownership  
+    /// **Returns** an uninitialised sensor  
     pub const fn new(sensor_variant: SensorVariant, i2c: I2C, delay: D) -> Self {
         return Self {
             variant: sensor_variant,
@@ -28,6 +37,8 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         };
     }
 
+    /// Initialises the sensor.  
+    /// **Errors** on an I2C error, bad PROM read, or a failed CRC validation
     pub fn init(&mut self) -> Result<(), Error<I2C::Error>> {
         self.coefficients = None;
 
@@ -56,6 +67,7 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         return Ok(());
     }
 
+    // Begins a temperature conversion
     fn temp_conversion(&mut self, osr: OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
         if self.coefficients.is_none() {
             return Err(Error::SensorUninitialised);
@@ -68,6 +80,7 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         return Ok(());
     }
 
+    // Begins a pressure conversion
     fn pres_conversion(&mut self, osr: OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
         if self.coefficients.is_none() {
             return Err(Error::SensorUninitialised);
@@ -95,6 +108,13 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         return Ok(adc_val);
     }
 
+    /// Starts pressure conversion, reads its value, starts and reads temperature
+    /// conversion, and compensates the measurement.  
+    /// Blocks for 2x [`crate::OverSamplingRatio`]-based conversion time delay, plus bus time.  
+    /// `osr` - Decides which oversampling ratio we use for conversions, and
+    ///         consequently the delay period.  
+    /// **Returns** the compensated [`crate::Measurement`] (see also [Known Limitations](crate#known-limitations)).  
+    /// **Errors on** an uninitialised sensor, I2C error, or bad adc read.
     pub fn measure(&mut self, osr: OverSamplingRatio) -> Result<Measurement, Error<I2C::Error>> {
         let Some(co) = self.coefficients else {
             return Err(Error::SensorUninitialised);
@@ -113,6 +133,9 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         return Ok(compensated_measurement);
     }
 
+    /// Consumes driver to give you back the bus and delay.  
+    /// Doesn't interact with the sensor.  
+    /// **Returns** the I2C bus and delay provider provided in [`crate::blocking::Ms5837::new()`].
     pub fn free(self) -> (I2C, D) {
         return (self.driver.free().free(), self.delay);
     }
