@@ -1,8 +1,8 @@
 use crate::Coefficients;
-use crate::CrcError;
 use crate::Error;
 use crate::Measurement;
 use crate::OverSamplingRatio;
+use crate::PROM_REGIONS;
 use crate::SensorVariant;
 use crate::interface_blocking;
 use crate::ll;
@@ -35,94 +35,46 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
 
         self.delay.delay_ms(10);
 
-        let mut read_coefficients = Coefficients {
-            word_0: 0,
-            c1_sens: 0,
-            c2_off: 0,
-            c3_tcs: 0,
-            c4_tco: 0,
-            c5_tref: 0,
-            c6_temp_sens: 0,
-        };
-
-        read_coefficients.word_0 = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::Word0)
-            .map_err(Error::BusError)?
-            .value();
-
-        let crc = (read_coefficients.word_0 >> 12) as u8;
-
-        read_coefficients.c1_sens = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C1Sens)
-            .map_err(Error::BusError)?
-            .value();
-        read_coefficients.c2_off = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C2Off)
-            .map_err(Error::BusError)?
-            .value();
-        read_coefficients.c3_tcs = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C3Tcs)
-            .map_err(Error::BusError)?
-            .value();
-        read_coefficients.c4_tco = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C4Tco)
-            .map_err(Error::BusError)?
-            .value();
-        read_coefficients.c5_tref = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C5Tref)
-            .map_err(Error::BusError)?
-            .value();
-        read_coefficients.c6_temp_sens = self
-            .driver
-            .prom_read()
-            .dispatch_out_at(ll::PromRegion::C6TempSens)
-            .map_err(Error::BusError)?
-            .value();
-
-        let calculated_crc = read_coefficients.calculate_crc();
-        if calculated_crc != crc {
-            return Err(Error::CrcMismatch(CrcError {
-                expected: crc,
-                calculated: calculated_crc,
-            }));
+        let mut read_prom = [0u16; 7];
+        for (slot, region) in read_prom.iter_mut().zip(PROM_REGIONS) {
+            *slot = self
+                .driver
+                .prom_read()
+                .dispatch_out_at(region)
+                .map_err(Error::BusError)?
+                .value();
         }
+
+        if read_prom[1..7] == [0u16; 6] {
+            return Err(Error::BadPromRead);
+        }
+
+        let read_coefficients = Coefficients::from_prom(read_prom).map_err(Error::CrcMismatch)?;
 
         self.coefficients = Some(read_coefficients);
 
         return Ok(());
     }
 
-    fn temp_conversion(&mut self, osr: &OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
+    fn temp_conversion(&mut self, osr: OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
         if self.coefficients.is_none() {
             return Err(Error::SensorUninitialised);
         }
         self.driver
             .convert_temperature()
-            .dispatch_at(osr.map())
+            .dispatch_at(osr.into())
             .map_err(Error::BusError)?;
 
         return Ok(());
     }
 
-    fn pres_conversion(&mut self, osr: &OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
+    fn pres_conversion(&mut self, osr: OverSamplingRatio) -> Result<(), Error<I2C::Error>> {
         if self.coefficients.is_none() {
             return Err(Error::SensorUninitialised);
         }
         self.driver
             .convert_pressure()
-            .dispatch_at(osr.map())
+            .dispatch_at(osr.into())
             .map_err(Error::BusError)?;
 
         return Ok(());
@@ -148,12 +100,12 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
             return Err(Error::SensorUninitialised);
         };
 
-        self.pres_conversion(&osr)?;
-        self.delay.delay_ms(osr.map_delay().into());
+        self.pres_conversion(osr)?;
+        self.delay.delay_ms(osr.conversion_delay_ms().into());
         let pressure_raw = self.adc_read()?;
 
-        self.temp_conversion(&osr)?;
-        self.delay.delay_ms(osr.map_delay().into());
+        self.temp_conversion(osr)?;
+        self.delay.delay_ms(osr.conversion_delay_ms().into());
         let temperature_raw = self.adc_read()?;
 
         let compensated_measurement = self.variant.compensate(pressure_raw, temperature_raw, &co);
@@ -161,7 +113,7 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
         return Ok(compensated_measurement);
     }
 
-    pub fn free(self) -> I2C {
-        return self.driver.free().free();
+    pub fn free(self) -> (I2C, D) {
+        return (self.driver.free().free(), self.delay);
     }
 }

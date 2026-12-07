@@ -1,35 +1,49 @@
 #![no_std]
+// #![deny(missing_docs)]
 
 #[cfg(not(any(feature = "blocking", feature = "async")))]
 compile_error!("enable at least one of the `blocking` or `async` features");
 
+//  MS5837 address can't be changed
 const I2C_ADDRESS: u8 = 0x76;
 
-#[cfg(feature = "async")]
+const PROM_REGIONS: [ll::PromRegion; 7] = [
+    ll::PromRegion::Word0,
+    ll::PromRegion::C1Sens,
+    ll::PromRegion::C2Off,
+    ll::PromRegion::C3Tcs,
+    ll::PromRegion::C4Tco,
+    ll::PromRegion::C5Tref,
+    ll::PromRegion::C6TempSens,
+];
+
 pub mod asynch;
 #[cfg(feature = "blocking")]
 pub mod blocking;
-#[cfg(feature = "async")]
 mod interface_async;
 #[cfg(feature = "blocking")]
 mod interface_blocking;
 mod ll;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SensorVariant {
     X30Ba,
     X02Ba,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrcError {
     pub expected: u8,
     pub calculated: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error<T: embedded_hal::i2c::Error> {
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Error<T> {
     SensorUninitialised,
+    BadPromRead,
     CrcMismatch(CrcError),
     BadAdcRead,
     BusError(T),
@@ -37,7 +51,7 @@ pub enum Error<T: embedded_hal::i2c::Error> {
 
 impl<T: embedded_hal::i2c::Error> core::error::Error for Error<T> {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverSamplingRatio {
     Osr256,
     Osr512,
@@ -47,13 +61,13 @@ pub enum OverSamplingRatio {
     Osr8192,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Measurement {
     temperature: i64, // as 0.01 deg Celsius
     pressure: i64,    // as Pascal
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Coefficients {
     word_0: u16,
     c1_sens: u16,
@@ -154,21 +168,22 @@ impl SensorVariant {
 impl<T: embedded_hal::i2c::Error> core::fmt::Display for Error<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::SensorUninitialised => write!(f, "MS5837 uninitialised"),
-            Error::CrcMismatch(crc) => write!(
+            Error::SensorUninitialised => f.write_str("sensor uninitialised"),
+            Error::CrcMismatch(c) => write!(
                 f,
-                "PROM CRC mismatch. Expected: {}, Calculated: {}",
-                crc.expected, crc.calculated
+                "prom crc mismatch: expected {}, calculated {}",
+                c.expected, c.calculated
             ),
-            Error::BadAdcRead => write!(f, "ADC read returned zero"),
-            Error::BusError(e) => write!(f, "I2C bus error: {:?}", e),
+            Error::BadPromRead => f.write_str("prom read all zeros"),
+            Error::BadAdcRead => f.write_str("adc read returned zero"),
+            Error::BusError(e) => write!(f, "i2c bus error: {}", e.kind()),
         }
     }
 }
 
-impl OverSamplingRatio {
-    fn map(&self) -> ll::OverSamplingRatio {
-        match self {
+impl From<OverSamplingRatio> for ll::OverSamplingRatio {
+    fn from(osr: OverSamplingRatio) -> Self {
+        match osr {
             OverSamplingRatio::Osr256 => return ll::OverSamplingRatio::Osr256,
             OverSamplingRatio::Osr512 => return ll::OverSamplingRatio::Osr512,
             OverSamplingRatio::Osr1024 => return ll::OverSamplingRatio::Osr1024,
@@ -177,7 +192,10 @@ impl OverSamplingRatio {
             OverSamplingRatio::Osr8192 => return ll::OverSamplingRatio::Osr8192,
         }
     }
-    fn map_delay(&self) -> u8 {
+}
+
+impl OverSamplingRatio {
+    fn conversion_delay_ms(self) -> u8 {
         match self {
             OverSamplingRatio::Osr256 => return 1,
             OverSamplingRatio::Osr512 => return 2,
@@ -190,46 +208,45 @@ impl OverSamplingRatio {
 }
 
 impl Measurement {
-    pub const fn temperature_centi_celsius(&self) -> i64 {
+    pub const fn temperature_centi_celsius(self) -> i64 {
         self.temperature
     }
-    pub const fn pressure_pascal_raw(&self) -> i64 {
+    pub const fn pressure_pascal(self) -> i64 {
         self.pressure
     }
 
-    pub fn temp_as_kelvin(&self) -> f64 {
+    pub fn temperature_to_kelvin(self) -> f64 {
         return (self.temperature as f64 + 27315.0) / 100.0;
     }
-    pub fn temp_as_celsius(&self) -> f64 {
+    pub fn temperature_to_celsius(self) -> f64 {
         return self.temperature as f64 / 100.0;
     }
-    pub fn temp_as_fahrenheit(&self) -> f64 {
+    pub fn temperature_to_fahrenheit(self) -> f64 {
         return (self.temperature as f64 * 1.8 + 3200.0) / 100.0;
     }
 
-    pub fn pressure_as_atm(&self) -> f64 {
+    pub fn pressure_to_atm(self) -> f64 {
         return (self.pressure as f64 / 100000.0) * 0.9869233;
     }
-
-    pub fn pressure_as_microbar(&self) -> f64 {
+    pub fn pressure_to_microbar(self) -> f64 {
         return self.pressure as f64 * 10.0;
     }
-    pub fn pressure_as_millibar(&self) -> f64 {
+    pub fn pressure_to_millibar(self) -> f64 {
         return self.pressure as f64 / 100.0;
     }
-    pub fn pressure_as_bar(&self) -> f64 {
+    pub fn pressure_to_bar(self) -> f64 {
         return self.pressure as f64 / 100000.0;
     }
-    pub fn pressure_as_millipascal(&self) -> f64 {
+    pub fn pressure_to_millipascal(self) -> f64 {
         return self.pressure as f64 * 1000.0;
     }
-    pub fn pressure_as_pascal(&self) -> f64 {
+    pub fn pressure_to_pascal(self) -> f64 {
         return self.pressure as f64;
     }
-    pub fn pressure_as_kilopascal(&self) -> f64 {
+    pub fn pressure_to_kilopascal(self) -> f64 {
         return self.pressure as f64 / 1000.0;
     }
-    pub fn pressure_as_megapascal(&self) -> f64 {
+    pub fn pressure_to_megapascal(self) -> f64 {
         return self.pressure as f64 / 1000000.0;
     }
 }
@@ -264,6 +281,29 @@ impl Coefficients {
             }
         }
         ((rem >> 12) & 0xF) as u8
+    }
+
+    fn from_prom(prom: [u16; 7]) -> Result<Self, CrcError> {
+        let c = Self {
+            word_0: prom[0],
+            c1_sens: prom[1],
+            c2_off: prom[2],
+            c3_tcs: prom[3],
+            c4_tco: prom[4],
+            c5_tref: prom[5],
+            c6_temp_sens: prom[6],
+        };
+
+        let crc = (c.word_0 >> 12) as u8;
+
+        let calculated_crc = c.calculate_crc();
+        if calculated_crc != crc {
+            return Err(CrcError {
+                expected: crc,
+                calculated: calculated_crc,
+            });
+        }
+        return Ok(c);
     }
 }
 
