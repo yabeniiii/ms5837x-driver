@@ -1,6 +1,10 @@
 //! A blocking and/or async driver for the TE Connectivity MS5837 series of
 //! barometers, for no_std systems using embedded_hal/embedded_hal_async.
 //!
+//! # Important
+//! Note that the driver is untested on the MS5837-02BA. I have followed the datasheet,
+//! so it should be correct, but I do not have that variant to actually test it.  
+//!
 //! At least one of the blocking or async features must be enabled in your
 //! cargo.toml. Both can be used simultaneously.
 //!
@@ -33,7 +37,7 @@
 //!
 //! // Then take your measurement
 //! match baro.measure(OverSamplingRatio::Osr8192) {
-//!     Ok(m) => (), // m contains your measurement. you can retreive values with, for example
+//!     Ok(m) => (), // m contains your measurement. you can retrieve values with, for example
 //!         // m.temperature_to_celsius(),
 //!         // m.pressure_to_atm()
 //!     Err(e) => (), // handle the error as you please
@@ -310,49 +314,49 @@ impl Measurement {
     }
 
     /// Temperature in Kelvin
-    pub fn temperature_to_kelvin(self) -> f64 {
-        return (self.temperature as f64 + 27315.0) / 100.0;
+    pub fn temperature_to_kelvin(self) -> f32 {
+        return (self.temperature as f32 + 27315.0) / 100.0;
     }
     /// Temperature in Celsius
-    pub fn temperature_to_celsius(self) -> f64 {
-        return self.temperature as f64 / 100.0;
+    pub fn temperature_to_celsius(self) -> f32 {
+        return self.temperature as f32 / 100.0;
     }
     /// Temperature in Fahrenheit
-    pub fn temperature_to_fahrenheit(self) -> f64 {
-        return (self.temperature as f64 * 1.8 + 3200.0) / 100.0;
+    pub fn temperature_to_fahrenheit(self) -> f32 {
+        return (self.temperature as f32 * 1.8 + 3200.0) / 100.0;
     }
 
-    /// Pressure in atmospheres (rounded to 7 decimals)
-    pub fn pressure_to_atm(self) -> f64 {
-        return (self.pressure as f64 / 100000.0) * 0.9869233;
+    /// Pressure in atmospheres (to 7 significant figures)
+    pub fn pressure_to_atm(self) -> f32 {
+        return (self.pressure as f32 / 100000.0) * 0.9869233;
     }
     /// Pressure in microbar
-    pub fn pressure_to_microbar(self) -> f64 {
-        return self.pressure as f64 * 10.0;
+    pub fn pressure_to_microbar(self) -> f32 {
+        return self.pressure as f32 * 10.0;
     }
     /// Pressure in millibar
-    pub fn pressure_to_millibar(self) -> f64 {
-        return self.pressure as f64 / 100.0;
+    pub fn pressure_to_millibar(self) -> f32 {
+        return self.pressure as f32 / 100.0;
     }
     /// Pressure in bar
-    pub fn pressure_to_bar(self) -> f64 {
-        return self.pressure as f64 / 100000.0;
+    pub fn pressure_to_bar(self) -> f32 {
+        return self.pressure as f32 / 100000.0;
     }
     /// Pressure in millipascal
-    pub fn pressure_to_millipascal(self) -> f64 {
-        return self.pressure as f64 * 1000.0;
+    pub fn pressure_to_millipascal(self) -> f32 {
+        return self.pressure as f32 * 1000.0;
     }
     /// Pressure in pascal
-    pub fn pressure_to_pascal(self) -> f64 {
-        return self.pressure as f64;
+    pub fn pressure_to_pascal(self) -> f32 {
+        return self.pressure as f32;
     }
     /// Pressure in kilopascal
-    pub fn pressure_to_kilopascal(self) -> f64 {
-        return self.pressure as f64 / 1000.0;
+    pub fn pressure_to_kilopascal(self) -> f32 {
+        return self.pressure as f32 / 1000.0;
     }
     /// Pressure in megapascal
-    pub fn pressure_to_megapascal(self) -> f64 {
-        return self.pressure as f64 / 1000000.0;
+    pub fn pressure_to_megapascal(self) -> f32 {
+        return self.pressure as f32 / 1000000.0;
     }
 }
 

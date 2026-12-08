@@ -63,7 +63,7 @@ impl<I2C: embedded_hal_async::i2c::I2c, D: embedded_hal_async::delay::DelayNs> M
                 .value();
         }
 
-        if read_prom[1..7] == [0u16; 6] {
+        if (read_prom[1..7] == [0u16; 6]) || (read_prom[1..7] == [u16::MAX; 6]) {
             return Err(Error::BadPromRead);
         }
 
@@ -120,7 +120,7 @@ impl<I2C: embedded_hal_async::i2c::I2c, D: embedded_hal_async::delay::DelayNs> M
 
     /// Starts pressure conversion, reads its value, starts and reads temperature
     /// conversion, and compensates the measurement.  
-    /// Awaits for 2x [`crate::OverSamplingRatio`]-based conversion time delay, plus bus time.  
+    /// Awaits 2x [`crate::OverSamplingRatio`]-based conversion time delay, plus bus time.  
     /// `osr` - Decides which oversampling ratio we use for conversions, and
     ///         consequently the delay period.  
     /// **Returns** the compensated [`crate::Measurement`] (see also [Known Limitations](crate#known-limitations)).  

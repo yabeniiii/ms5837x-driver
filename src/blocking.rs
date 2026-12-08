@@ -56,7 +56,7 @@ impl<I2C: embedded_hal::i2c::I2c, D: embedded_hal::delay::DelayNs> Ms5837<I2C, D
                 .value();
         }
 
-        if read_prom[1..7] == [0u16; 6] {
+        if (read_prom[1..7] == [0u16; 6]) || (read_prom[1..7] == [u16::MAX; 6]) {
             return Err(Error::BadPromRead);
         }
 
